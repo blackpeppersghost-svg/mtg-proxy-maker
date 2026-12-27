@@ -93,32 +93,40 @@ def parse_decklist(
     return cards, skipped_basics
 
 
-def extract_face_urls(card_obj: dict, size: str = "png") -> tuple[str, ...]:
-    """通常カード・両面カード両方から指定サイズの画像URL（表・裏）を取り出す"""
+def extract_face_urls(
+    card_obj: dict, size: str = "png"
+) -> tuple[tuple[str, ...], bool]:
+    """通常カード・両面カード両方から画像URL（表・裏）と要求サイズ完全一致フラグを返す"""
     fallback_order = [size, "png", "large", "normal", "small"]
 
-    def pick_uri(uris: dict) -> str | None:
-        for k in fallback_order:
+    def pick_uri(uris: dict) -> tuple[str | None, bool]:
+        for idx, k in enumerate(fallback_order):
             if uris.get(k):
-                return uris[k]
-        return None
+                return uris[k], (idx == 0)
+        return None, False
 
     urls = []
+    all_exact = True
     if "image_uris" in card_obj:
-        u = pick_uri(card_obj["image_uris"])
+        u, is_exact = pick_uri(card_obj["image_uris"])
         if u:
             urls.append(u)
+            all_exact = is_exact
     elif "card_faces" in card_obj:
         for face in card_obj["card_faces"][:2]:
             if "image_uris" in face:
-                u = pick_uri(face["image_uris"])
+                u, is_exact = pick_uri(face["image_uris"])
                 if u:
                     urls.append(u)
-    return tuple(urls)
+                    all_exact = all_exact and is_exact
+
+    if not urls:
+        return (), False
+    return tuple(urls), all_exact
 
 
 def normalize_print_info(c: dict) -> dict | None:
-    """ScryfallのカードJSONから表示・出力・通常版判定に必要な情報を整理"""
+    """ScryfallのカードJSONから表示・出力・通常版/高画質判定に必要な情報を整理"""
     if (
         c.get("image_status") == "missing"
         or c.get("oversized")
@@ -127,8 +135,8 @@ def normalize_print_info(c: dict) -> dict | None:
     ):
         return None
 
-    png_urls = extract_face_urls(c, "png")
-    thumb_urls = extract_face_urls(c, "normal")
+    png_urls, has_png = extract_face_urls(c, "png")
+    thumb_urls, _ = extract_face_urls(c, "normal")
     if not png_urls or not thumb_urls:
         return None
 
@@ -140,6 +148,7 @@ def normalize_print_info(c: dict) -> dict | None:
     security_stamp = c.get("security_stamp") or ""
     finishes = c.get("finishes") or []
     image_status = c.get("image_status") or ""
+    highres_image_flag = bool(c.get("highres_image"))
 
     is_textless = bool(c.get("textless"))
     is_variation = bool(c.get("variation"))
@@ -167,9 +176,25 @@ def normalize_print_info(c: dict) -> dict | None:
     is_regular = is_standard_treatment and is_modern_frame
     is_usable = (image_status != "placeholder") and (not is_textless)
 
+    if not is_usable:
+        highres_rank = 0
+    elif image_status == "highres_scan":
+        highres_rank = 2
+    elif highres_image_flag and image_status != "lowres":
+        highres_rank = 1
+    else:
+        highres_rank = 0
+    is_highres = highres_rank > 0
+
     tags = []
     if is_regular:
         tags.append("通常版")
+    if is_highres:
+        tags.append("高画質")
+    elif image_status == "lowres":
+        tags.append("低解像度")
+    elif image_status == "placeholder":
+        tags.append("仮画像")
     if border_color == "borderless":
         tags.append("ボーダーレス")
     elif border_color == "white":
@@ -202,10 +227,6 @@ def normalize_print_info(c: dict) -> dict | None:
         tags.append("特殊セット")
     if is_ub_or_acorn:
         tags.append("コラボ・特殊枠")
-    if image_status == "lowres":
-        tags.append("低解像度")
-    elif image_status == "placeholder":
-        tags.append("仮画像")
 
     lang = c.get("lang", "")
     lang_label = "日本語" if lang == "ja" else ("英語" if lang == "en" else lang.upper())
@@ -240,6 +261,9 @@ def normalize_print_info(c: dict) -> dict | None:
         "is_standard_treatment": is_standard_treatment,
         "is_regular": is_regular,
         "is_usable": is_usable,
+        "highres_rank": highres_rank,
+        "is_highres": is_highres,
+        "has_png": has_png,
         "is_booster": bool(c.get("booster")),
         "has_nonfoil": "nonfoil" in finishes,
         "tags": tags,
@@ -342,10 +366,14 @@ def fetch_all_prints(card_name: str) -> tuple[dict, ...]:
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
-def fetch_print_by_set_number(set_code: str, collector_number: str) -> dict | None:
-    """セットコード・コレクター番号でピンポイント取得（日本語版を優先）"""
+def fetch_prints_by_set_number(
+    set_code: str, collector_number: str
+) -> tuple[dict, ...]:
+    """セットコード・コレクター番号から日本語版・英語版候補を取得"""
     sc = quote(set_code.lower(), safe="")
     cn = quote(collector_number, safe="")
+    found = []
+    seen_ids = set()
     for suffix in ("/ja", ""):
         r = requests.get(
             f"https://api.scryfall.com/cards/{sc}/{cn}{suffix}",
@@ -354,58 +382,30 @@ def fetch_print_by_set_number(set_code: str, collector_number: str) -> dict | No
         )
         if r.status_code == 200:
             info = normalize_print_info(r.json())
-            if info and info["image_status"] != "placeholder":
-                return info
+            if info and info["id"] not in seen_ids:
+                seen_ids.add(info["id"])
+                found.append(info)
         time.sleep(0.1)
-    return None
+    return tuple(found)
 
 
-def filter_prints(
-    prints: tuple[dict, ...], lang_mode: str, only_regular: bool = False
-) -> list[dict]:
-    """言語設定・通常版絞り込みに応じてプリント候補を整理"""
-    target = [p for p in prints if p["is_regular"]] if only_regular else list(prints)
-
-    if lang_mode == "日本語版のみ":
-        return [p for p in target if p["lang"] == "ja"]
-    if lang_mode == "英語版も含めてすべて表示":
-        return target
-
-    grouped: dict[tuple[str, str], dict] = {}
-    for p in target:
-        gk = (p["set_code"], p["collector_number"])
-        existing = grouped.get(gk)
-        if existing is None:
-            grouped[gk] = p
-        elif (
-            existing["lang"] != "ja"
-            and p["lang"] == "ja"
-            and p["image_status"] != "placeholder"
-        ):
-            grouped[gk] = p
-        elif (
-            existing["image_status"] == "placeholder"
-            and p["image_status"] != "placeholder"
-        ):
-            grouped[gk] = p
-    return sorted(
-        grouped.values(),
-        key=lambda x: (x["released_at"], x["is_regular"], x["lang"] == "ja"),
-        reverse=True,
-    )
-
-
-def default_print_sort_key(p: dict) -> tuple:
+def default_print_sort_key(
+    p: dict, prefer_ja_over_highres: bool = False
+) -> tuple:
     """自動選択用の優先順位（大きいタプルほど優先）"""
+    if prefer_ja_over_highres:
+        priority_fields = (p["lang"] == "ja", p["highres_rank"], p["has_png"])
+    else:
+        priority_fields = (p["highres_rank"], p["has_png"], p["lang"] == "ja")
+
     return (
         p["is_usable"],                  # 仮画像・テキストなしを回避
         p["is_standard_treatment"],      # 通常仕様（非プロモ・非特殊枠・非特殊セット等）
-        p["lang"] == "ja",               # 日本語版優先
+        *priority_fields,                # デフォルト: 高画質・PNG -> 日本語優先
         p["is_modern_frame"],            # モダン通常枠（2015 / 2003）優先
         p["border_color"] == "black",    # 黒枠を白枠より優先
         p["frame"] == "2015",            # 2015枠を2003枠より優先
         p["set_type_rank"],              # 通常ブースター系 > draft_innovation > commander
-        p["image_status"] == "highres_scan",
         p["has_nonfoil"],                # 非Foil収録ありを優先
         p["is_booster"],                 # ブースター収録品を優先
         p["released_at"],                # 発売日が新しい順
@@ -413,11 +413,63 @@ def default_print_sort_key(p: dict) -> tuple:
     )
 
 
-def pick_default_print(prints: tuple[dict, ...]) -> dict | None:
-    """自動選択時：通常版・日本語版・モダン枠・高解像度を優先"""
+def pick_default_print(
+    prints: tuple[dict, ...], prefer_ja_over_highres: bool = False
+) -> dict | None:
+    """自動選択時：通常版かつ高画質（デフォルトでは日本語版より画質を優先）を選択"""
     if not prints:
         return None
-    return max(prints, key=default_print_sort_key)
+    return max(
+        prints,
+        key=lambda p: default_print_sort_key(p, prefer_ja_over_highres),
+    )
+
+
+def pick_print_by_set_number(
+    set_code: str, collector_number: str, prefer_ja_over_highres: bool = False
+) -> dict | None:
+    """セットコード・コレクター番号指定時に仮画像を避けて優先ルールで選択"""
+    candidates = [
+        p
+        for p in fetch_prints_by_set_number(set_code, collector_number)
+        if p["image_status"] != "placeholder"
+    ]
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda p: default_print_sort_key(p, prefer_ja_over_highres),
+    )
+
+
+def filter_prints(
+    prints: tuple[dict, ...],
+    lang_mode: str,
+    only_regular: bool = False,
+    only_highres: bool = False,
+    prefer_ja_over_highres: bool = False,
+) -> list[dict]:
+    """言語設定・通常版・高画質絞り込みに応じてプリント候補を整理"""
+    target = list(prints)
+    if only_regular:
+        target = [p for p in target if p["is_regular"]]
+    if only_highres:
+        target = [p for p in target if p["is_highres"]]
+
+    sort_key = lambda x: default_print_sort_key(x, prefer_ja_over_highres)
+
+    if lang_mode == "日本語版のみ":
+        return sorted((p for p in target if p["lang"] == "ja"), key=sort_key, reverse=True)
+    if lang_mode == "英語版も含めてすべて表示":
+        return sorted(target, key=sort_key, reverse=True)
+
+    grouped: dict[tuple[str, str], dict] = {}
+    for p in target:
+        gk = (p["set_code"], p["collector_number"])
+        existing = grouped.get(gk)
+        if existing is None or sort_key(p) > sort_key(existing):
+            grouped[gk] = p
+    return sorted(grouped.values(), key=sort_key, reverse=True)
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -657,6 +709,11 @@ with col2:
     draw_marks = st.checkbox("切り取りガイド線を入れる", value=True)
     compress_jpeg = st.checkbox("軽量化（コンビニ印刷推奨）", value=True)
 
+prefer_ja_over_highres = st.checkbox(
+    "高画質より日本語版を優先する（OFF: 通常版＋高画質を優先し、その中から日本語版を選択）",
+    value=False,
+)
+
 parsed_deck, skipped_basics_preview = parse_decklist(deck_text, exclude_basics)
 unique_card_names: list[str] = []
 seen_keys: set[str] = set()
@@ -670,7 +727,7 @@ for _, name, _, _ in parsed_deck:
 st.divider()
 st.subheader("再録・絵違いの選択（任意）")
 st.caption(
-    "未指定のカードは通常版・日本語版（最新・高解像度優先）を自動選択します。"
+    "未指定のカードは通常版かつ高画質スキャン（`highres_scan`）を最優先し、その中から日本語版を自動選択します。"
     "リストに `(SET) 番号` がある場合はそのプリントを使用します。"
 )
 
@@ -716,14 +773,14 @@ if active_gallery_name:
     if all_prints:
         active_key = active_gallery_name.lower()
         current_sel = selected_prints.get(active_key)
-        auto_default = pick_default_print(all_prints)
+        auto_default = pick_default_print(all_prints, prefer_ja_over_highres)
 
-        f_col1, f_col2, f_col3 = st.columns([2, 1.5, 1])
+        f_col1, f_col2, f_col3 = st.columns([2, 1.8, 1])
         with f_col1:
             lang_mode = st.radio(
                 "表示言語",
                 [
-                    "各絵柄で日本語優先（英語限定アート含む）",
+                    "各絵柄で重複整理（自動優先ルール準拠）",
                     "日本語版のみ",
                     "英語版も含めてすべて表示",
                 ],
@@ -731,17 +788,29 @@ if active_gallery_name:
             )
         with f_col2:
             print_filter_text = st.text_input(
-                "絞り込み（セット・番号・絵師・仕様）",
-                placeholder="例: 通常版, SLD, ボーダーレス, 旧枠",
+                "絞り込み（スペース区切りAND検索）",
+                placeholder="例: 通常版 高画質, SLD, 旧枠",
             )
-            only_regular = st.checkbox("通常版のみ表示", value=False)
+            t_col1, t_col2 = st.columns(2)
+            with t_col1:
+                only_regular = st.checkbox("通常版のみ表示", value=False)
+            with t_col2:
+                only_highres = st.checkbox("高画質のみ表示", value=False)
         with f_col3:
             per_page = st.selectbox("表示件数", [12, 24, 48, "すべて"], index=0)
 
-        filtered = filter_prints(all_prints, lang_mode, only_regular=only_regular)
+        filtered = filter_prints(
+            all_prints,
+            lang_mode,
+            only_regular=only_regular,
+            only_highres=only_highres,
+            prefer_ja_over_highres=prefer_ja_over_highres,
+        )
         if print_filter_text.strip():
-            kw = print_filter_text.strip().lower()
-            filtered = [p for p in filtered if kw in p["search_blob"]]
+            tokens = print_filter_text.strip().lower().split()
+            filtered = [
+                p for p in filtered if all(tok in p["search_blob"] for tok in tokens)
+            ]
 
         header_col1, header_col2 = st.columns([3, 1], vertical_alignment="center")
         with header_col1:
@@ -878,7 +947,9 @@ if load_preview_btn:
             if custom:
                 chosen_print = custom
             else:
-                chosen_print = pick_default_print(fetch_all_prints(target_preview_name))
+                chosen_print = pick_default_print(
+                    fetch_all_prints(target_preview_name), prefer_ja_over_highres
+                )
 
             if not chosen_print:
                 st.session_state["preview_card"] = None
@@ -927,6 +998,9 @@ if st.button("PDFを生成", type="primary"):
         status = st.empty()
         pdf_images = []
         not_found = []
+        fallback_en_for_highres = []
+        lowres_cards = []
+        non_regular_cards = []
         reader_cache: dict[tuple[str, ...], list[ImageReader]] = {}
 
         for i, (count, name, set_code, collector_number) in enumerate(parsed):
@@ -934,18 +1008,51 @@ if st.button("PDFを生成", type="primary"):
             try:
                 custom = selected_prints.get(name.lower())
                 chosen_print = None
+                all_prints_for_card = ()
 
                 if custom:
                     chosen_print = custom
                 elif set_code and collector_number:
-                    chosen_print = fetch_print_by_set_number(set_code, collector_number)
+                    chosen_print = pick_print_by_set_number(
+                        set_code, collector_number, prefer_ja_over_highres
+                    )
 
                 if not chosen_print:
-                    chosen_print = pick_default_print(fetch_all_prints(name))
+                    all_prints_for_card = fetch_all_prints(name)
+                    chosen_print = pick_default_print(
+                        all_prints_for_card, prefer_ja_over_highres
+                    )
 
                 if not chosen_print:
                     not_found.append(name)
                 else:
+                    if not chosen_print["is_highres"]:
+                        entry = f"{name} → {chosen_print['label']}"
+                        if entry not in lowres_cards:
+                            lowres_cards.append(entry)
+
+                    if all_prints_for_card:
+                        has_ja_standard = any(
+                            p["is_usable"]
+                            and p["is_standard_treatment"]
+                            and p["lang"] == "ja"
+                            for p in all_prints_for_card
+                        )
+                        if (
+                            not prefer_ja_over_highres
+                            and chosen_print["lang"] != "ja"
+                            and has_ja_standard
+                            and chosen_print["is_highres"]
+                        ):
+                            entry = f"{name} → {chosen_print['label']}"
+                            if entry not in fallback_en_for_highres:
+                                fallback_en_for_highres.append(entry)
+
+                        if not chosen_print["is_standard_treatment"]:
+                            entry = f"{name} → {chosen_print['label']}"
+                            if entry not in non_regular_cards:
+                                non_regular_cards.append(entry)
+
                     urls = (
                         chosen_print["png_urls"]
                         if include_back
@@ -976,6 +1083,21 @@ if st.button("PDFを生成", type="primary"):
 
         if not_found:
             st.error(f"取得できなかったカード: {', '.join(not_found)}")
+        if fallback_en_for_highres:
+            st.info(
+                "高画質優先のため英語版を選択したカード（日本語通常版が低画質等）:\n- "
+                + "\n- ".join(fallback_en_for_highres)
+            )
+        if lowres_cards:
+            st.warning(
+                "高画質版が見つからず低解像度画像を使用したカード:\n- "
+                + "\n- ".join(lowres_cards)
+            )
+        if non_regular_cards:
+            st.info(
+                "通常版が見つからず特殊仕様/特殊セットを使用したカード:\n- "
+                + "\n- ".join(non_regular_cards)
+            )
 
         msg = f"完了！ 全 {len(pdf_images)} 枚 / {pages} ページ（{size_mb:.2f} MB）"
         if skipped_basics > 0:
