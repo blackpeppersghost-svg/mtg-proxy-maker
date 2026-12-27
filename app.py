@@ -1,0 +1,867 @@
+import io
+import os
+import re
+import time
+from urllib.parse import quote
+
+import reportlab
+import requests
+import streamlit as st
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
+
+CARD_W = 63 * mm
+CARD_H = 88 * mm
+PAGE_W, PAGE_H = A4
+MARGIN_X = (PAGE_W - CARD_W * 3) / 2
+MARGIN_Y = (PAGE_H - CARD_H * 3) / 2
+
+HEADERS = {"User-Agent": "MTGProxyMaker/1.0"}
+
+BASIC_LANDS = {
+    "plains", "island", "swamp", "mountain", "forest",
+    "平地", "島", "沼", "山", "森",
+}
+
+
+def get_watermark_params(position: str) -> dict:
+    """PDF描画とプレビュー画像で共通の透かし配置パラメータを返す"""
+    if position == "アート枠（テキスト回避）":
+        return {"rel_y_from_bottom": 0.67, "font_size_pt": 24, "angle": 0}
+    return {"rel_y_from_bottom": 0.50, "font_size_pt": 34, "angle": 35}
+
+
+def parse_decklist(
+    text: str, exclude_basics: bool
+) -> tuple[list[tuple[int, str, str | None, str | None]], int]:
+    """デッキリストを (枚数, カード名, セットコード, コレクター番号) に変換"""
+    cards = []
+    skipped_basics = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.lower().startswith(
+            ("//", "#", "deck", "sideboard", "commander", "companion")
+        ) or line.startswith(("デッキ", "サイドボード")):
+            continue
+        m = re.match(
+            r"^(\d+)x?\s+(.+?)(?:\s+\(([A-Za-z0-9]+)\)\s+([A-Za-z0-9★\-]+).*)?$",
+            line,
+        )
+        if m:
+            count = int(m.group(1))
+            name = m.group(2).strip()
+            set_code = m.group(3).upper() if m.group(3) else None
+            collector_number = m.group(4) if m.group(4) else None
+            if exclude_basics and name.lower() in BASIC_LANDS:
+                skipped_basics += count
+                continue
+            cards.append((count, name, set_code, collector_number))
+    return cards, skipped_basics
+
+
+def extract_face_urls(card_obj: dict, size: str = "png") -> tuple[str, ...]:
+    """通常カード・両面カード両方から指定サイズの画像URL（表・裏）を取り出す"""
+    fallback_order = [size, "png", "large", "normal", "small"]
+
+    def pick_uri(uris: dict) -> str | None:
+        for k in fallback_order:
+            if uris.get(k):
+                return uris[k]
+        return None
+
+    urls = []
+    if "image_uris" in card_obj:
+        u = pick_uri(card_obj["image_uris"])
+        if u:
+            urls.append(u)
+    elif "card_faces" in card_obj:
+        for face in card_obj["card_faces"][:2]:
+            if "image_uris" in face:
+                u = pick_uri(face["image_uris"])
+                if u:
+                    urls.append(u)
+    return tuple(urls)
+
+
+def normalize_print_info(c: dict) -> dict | None:
+    """ScryfallのカードJSONから表示・出力に必要な情報を整理"""
+    if c.get("image_status") == "missing":
+        return None
+    png_urls = extract_face_urls(c, "png")
+    thumb_urls = extract_face_urls(c, "normal")
+    if not png_urls or not thumb_urls:
+        return None
+
+    tags = []
+    if c.get("border_color") == "borderless":
+        tags.append("ボーダーレス")
+    if c.get("full_art"):
+        tags.append("フルアート")
+    frame_effects = c.get("frame_effects") or []
+    if "showcase" in frame_effects:
+        tags.append("ショーケース")
+    if "extendedart" in frame_effects:
+        tags.append("拡張アート")
+    if "etched" in frame_effects:
+        tags.append("エッチング")
+    if "inverted" in frame_effects:
+        tags.append("反転")
+    if c.get("frame") in ("1993", "1997"):
+        tags.append("旧枠")
+    if c.get("promo"):
+        tags.append("プロモ")
+    image_status = c.get("image_status", "")
+    if image_status == "lowres":
+        tags.append("低解像度")
+    elif image_status == "placeholder":
+        tags.append("仮画像")
+
+    lang = c.get("lang", "")
+    lang_label = "日本語" if lang == "ja" else ("英語" if lang == "en" else lang.upper())
+    set_code = (c.get("set") or "").upper()
+    set_name = c.get("set_name") or ""
+    collector_number = str(c.get("collector_number") or "")
+    released_at = c.get("released_at") or ""
+    artist = c.get("artist") or ""
+
+    tag_str = " / ".join(tags)
+    label = f"{set_code} #{collector_number} [{lang_label}] ({released_at[:4]})"
+    search_blob = " ".join(
+        [set_code, set_name, collector_number, released_at, artist, lang_label, tag_str]
+    ).lower()
+
+    return {
+        "id": c.get("id", f"{set_code}_{collector_number}_{lang}"),
+        "set_code": set_code,
+        "set_name": set_name,
+        "collector_number": collector_number,
+        "released_at": released_at,
+        "lang": lang,
+        "lang_label": lang_label,
+        "artist": artist,
+        "tags": tags,
+        "image_status": image_status,
+        "thumb_url": thumb_urls[0],
+        "png_urls": png_urls,
+        "label": label,
+        "search_blob": search_blob,
+    }
+
+
+def resolve_card_oracle(card_name: str) -> tuple[str | None, dict | None]:
+    """カード名（英語・日本語）から oracle_id と基準カードオブジェクトを取得"""
+    is_ascii = all(ord(c) < 128 for c in card_name)
+    card_obj = None
+
+    if is_ascii:
+        r = requests.get(
+            "https://api.scryfall.com/cards/named",
+            params={"fuzzy": card_name},
+            headers=HEADERS,
+            timeout=10,
+        )
+        if r.status_code == 200:
+            card_obj = r.json()
+    else:
+        candidates = [card_name]
+        if "//" in card_name:
+            candidates.append(card_name.split("//")[0].strip())
+        for query_name in candidates:
+            for q in (f'lang:ja !"{query_name}"', f'lang:ja "{query_name}"'):
+                r = requests.get(
+                    "https://api.scryfall.com/cards/search",
+                    params={"q": q, "include_multilingual": "true"},
+                    headers=HEADERS,
+                    timeout=10,
+                )
+                if r.status_code == 200 and r.json().get("data"):
+                    card_obj = r.json()["data"][0]
+                    break
+                time.sleep(0.1)
+            if card_obj:
+                break
+
+    if not card_obj:
+        return None, None
+    return card_obj.get("oracle_id"), card_obj
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def fetch_all_prints(card_name: str) -> tuple[dict, ...]:
+    """指定カードの再録・絵違い一覧（日本語版＋英語版）を新しい順で取得"""
+    oracle_id, base_card = resolve_card_oracle(card_name)
+    time.sleep(0.1)
+
+    if not base_card:
+        return ()
+
+    if not oracle_id:
+        single = normalize_print_info(base_card)
+        return (single,) if single else ()
+
+    url = "https://api.scryfall.com/cards/search"
+    params = {
+        "q": f"oracleid:{oracle_id} (lang:ja OR lang:en)",
+        "unique": "prints",
+        "order": "released",
+        "dir": "desc",
+        "include_multilingual": "true",
+    }
+
+    raw_cards = []
+    for _ in range(5):  # 175件/ページ × 最大5ページ
+        if params is not None:
+            r = requests.get(url, params=params, headers=HEADERS, timeout=15)
+            params = None
+        else:
+            r = requests.get(url, headers=HEADERS, timeout=15)
+        if r.status_code != 200:
+            break
+        data = r.json()
+        raw_cards.extend(data.get("data", []))
+        if not data.get("has_more") or not data.get("next_page"):
+            break
+        url = data["next_page"]
+        time.sleep(0.1)
+
+    prints = []
+    for c in raw_cards:
+        info = normalize_print_info(c)
+        if info:
+            prints.append(info)
+
+    if not prints:
+        single = normalize_print_info(base_card)
+        if single:
+            prints.append(single)
+
+    return tuple(prints)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def fetch_print_by_set_number(set_code: str, collector_number: str) -> dict | None:
+    """セットコード・コレクター番号でピンポイント取得（日本語版を優先）"""
+    sc = quote(set_code.lower(), safe="")
+    cn = quote(collector_number, safe="")
+    for suffix in ("/ja", ""):
+        r = requests.get(
+            f"https://api.scryfall.com/cards/{sc}/{cn}{suffix}",
+            headers=HEADERS,
+            timeout=10,
+        )
+        if r.status_code == 200:
+            info = normalize_print_info(r.json())
+            if info and info["image_status"] != "placeholder":
+                return info
+        time.sleep(0.1)
+    return None
+
+
+def filter_prints(prints: tuple[dict, ...], lang_mode: str) -> list[dict]:
+    """言語設定に応じてプリント候補を絞り込み・重複整理"""
+    if lang_mode == "日本語版のみ":
+        return [p for p in prints if p["lang"] == "ja"]
+    if lang_mode == "英語版も含めてすべて表示":
+        return list(prints)
+
+    # 同一セット＋番号は日本語版を優先しつつ、英語限定アートも残す
+    grouped: dict[tuple[str, str], dict] = {}
+    for p in prints:
+        gk = (p["set_code"], p["collector_number"])
+        existing = grouped.get(gk)
+        if existing is None:
+            grouped[gk] = p
+        elif (
+            existing["lang"] != "ja"
+            and p["lang"] == "ja"
+            and p["image_status"] != "placeholder"
+        ):
+            grouped[gk] = p
+        elif (
+            existing["image_status"] == "placeholder"
+            and p["image_status"] != "placeholder"
+        ):
+            grouped[gk] = p
+    return sorted(
+        grouped.values(),
+        key=lambda x: (x["released_at"], x["lang"] == "ja"),
+        reverse=True,
+    )
+
+
+def pick_default_print(prints: tuple[dict, ...]) -> dict | None:
+    """自動選択時：最新の日本語実画像を優先し、なければ英語版へフォールバック"""
+    if not prints:
+        return None
+    for pred in (
+        lambda p: p["lang"] == "ja" and p["image_status"] != "placeholder",
+        lambda p: p["lang"] == "ja",
+        lambda p: p["image_status"] != "placeholder",
+        lambda p: True,
+    ):
+        for p in prints:
+            if pred(p):
+                return p
+    return None
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def download_image_bytes(url: str) -> bytes:
+    """元画像のバイト列をダウンロードしてキャッシュ"""
+    r = requests.get(url, headers=HEADERS, timeout=15)
+    r.raise_for_status()
+    return r.content
+
+
+def build_image_reader(raw_bytes: bytes, compress_jpeg: bool) -> ImageReader:
+    """必要に応じて高品質JPEG化してPDF用のImageReaderを生成"""
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    buf = io.BytesIO()
+    if compress_jpeg:
+        img.save(buf, format="JPEG", quality=92, optimize=True)
+    else:
+        img.save(buf, format="PNG")
+    buf.seek(0)
+    return ImageReader(buf)
+
+
+def load_preview_font(font_size_px: int) -> ImageFont.ImageFont:
+    """OS環境に応じて太字サンセリフ系フォントを読み込む"""
+    reportlab_vera_bold = os.path.join(
+        os.path.dirname(reportlab.__file__), "fonts", "VeraBd.ttf"
+    )
+    candidates = [
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        reportlab_vera_bold,
+        "arialbd.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/Library/Fonts/Arial Bold.ttf",
+    ]
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, font_size_px)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=font_size_px)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def render_watermark_preview(
+    raw_bytes: bytes,
+    add_watermark: bool,
+    position: str,
+    alpha: float,
+    compress_jpeg: bool,
+) -> Image.Image:
+    """PDF出力に近いサイズ比率・位置・透明度で1枚分のプレビュー画像を生成"""
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+
+    if compress_jpeg:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=92, optimize=True)
+        buf.seek(0)
+        img = Image.open(buf).convert("RGB")
+
+    if not add_watermark:
+        return img
+
+    base = img.convert("RGBA")
+    w, h = base.size
+    px_per_pt = w / CARD_W
+
+    params = get_watermark_params(position)
+    font_size_px = max(8, int(round(params["font_size_pt"] * px_per_pt)))
+    stroke_w = max(1, int(round(0.4 * px_per_pt)))
+    angle = params["angle"]
+    cx = w / 2
+    cy = h * (1.0 - params["rel_y_from_bottom"])
+
+    text = "PROXY"
+    font = load_preview_font(font_size_px)
+
+    temp_draw = ImageDraw.Draw(Image.new("L", (1, 1), 0))
+    bbox = temp_draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    pad = stroke_w * 2 + 12
+    cw = tw + pad * 2
+    ch = th + pad * 2
+    draw_x = cw / 2 - (bbox[0] + bbox[2]) / 2
+    draw_y = ch / 2 - (bbox[1] + bbox[3]) / 2
+
+    fill_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(fill_mask).text((draw_x, draw_y), text, font=font, fill=255)
+
+    stroke_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(stroke_mask).text(
+        (draw_x, draw_y),
+        text,
+        font=font,
+        fill=255,
+        stroke_width=stroke_w,
+        stroke_fill=255,
+    )
+
+    halo_mask = ImageChops.subtract(stroke_mask, fill_mask)
+    stroke_alpha_ratio = min(alpha * 1.2, 1.0)
+
+    fill_layer = Image.new("RGBA", (cw, ch), (255, 255, 255, 0))
+    fill_layer.putalpha(fill_mask.point(lambda p: int(round(p * alpha))))
+
+    stroke_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    stroke_layer.putalpha(halo_mask.point(lambda p: int(round(p * stroke_alpha_ratio))))
+
+    txt_layer = Image.alpha_composite(stroke_layer, fill_layer)
+    if angle:
+        txt_layer = txt_layer.rotate(
+            angle, expand=True, resample=Image.Resampling.BICUBIC
+        )
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    paste_x = int(round(cx - txt_layer.width / 2))
+    paste_y = int(round(cy - txt_layer.height / 2))
+    overlay.paste(txt_layer, (paste_x, paste_y))
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def draw_proxy_watermark(
+    c: canvas.Canvas,
+    x: float,
+    y: float,
+    position: str,
+    alpha: float,
+):
+    """カード上にうっすら 'PROXY' の透かしを描画"""
+    c.saveState()
+    font_name = "Helvetica-Bold"
+    text = "PROXY"
+
+    params = get_watermark_params(position)
+    cx = x + CARD_W / 2
+    cy = y + CARD_H * params["rel_y_from_bottom"]
+    font_size = params["font_size_pt"]
+    angle = params["angle"]
+
+    c.translate(cx, cy)
+    if angle:
+        c.rotate(angle)
+
+    c.setFillColorRGB(1, 1, 1)
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setFillAlpha(alpha)
+    c.setStrokeAlpha(min(alpha * 1.2, 1.0))
+    c.setLineWidth(0.8)
+
+    text_w = c.stringWidth(text, font_name, font_size)
+    tx = c.beginText(-text_w / 2, -font_size * 0.35)
+    tx.setFont(font_name, font_size)
+    tx.setTextRenderMode(2)
+    tx.textOut(text)
+    c.drawText(tx)
+    c.restoreState()
+
+
+def draw_crop_marks(c: canvas.Canvas):
+    """切り取りガイド線（外側の余白のみ）"""
+    c.setStrokeColorRGB(0.6, 0.6, 0.6)
+    c.setLineWidth(0.3)
+    mark_len = 5 * mm
+
+    for col in range(4):
+        x = MARGIN_X + col * CARD_W
+        c.line(x, MARGIN_Y - mark_len, x, MARGIN_Y)
+        c.line(x, MARGIN_Y + 3 * CARD_H, x, MARGIN_Y + 3 * CARD_H + mark_len)
+
+    for row in range(4):
+        y = MARGIN_Y + row * CARD_H
+        c.line(MARGIN_X - mark_len, y, MARGIN_X, y)
+        c.line(MARGIN_X + 3 * CARD_W, y, MARGIN_X + 3 * CARD_W + mark_len, y)
+
+
+def generate_pdf(
+    image_list: list[ImageReader],
+    draw_marks: bool,
+    add_watermark: bool,
+    watermark_pos: str,
+    watermark_alpha: float,
+) -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+
+    for idx, img_reader in enumerate(image_list):
+        pos = idx % 9
+        if idx > 0 and pos == 0:
+            if draw_marks:
+                draw_crop_marks(c)
+            c.showPage()
+
+        col = pos % 3
+        row = 2 - (pos // 3)
+        x = MARGIN_X + col * CARD_W
+        y = MARGIN_Y + row * CARD_H
+        c.drawImage(img_reader, x, y, width=CARD_W, height=CARD_H)
+
+        if add_watermark:
+            draw_proxy_watermark(c, x, y, watermark_pos, watermark_alpha)
+
+    if draw_marks and image_list:
+        draw_crop_marks(c)
+
+    c.save()
+    return buf.getvalue()
+
+
+# --- Session State ---
+st.session_state.setdefault("selected_prints", {})
+st.session_state.setdefault("preview_card", None)
+st.session_state.setdefault("gallery_target_name", "")
+
+selected_prints: dict[str, dict] = st.session_state["selected_prints"]
+
+
+# --- Streamlit UI ---
+st.title("MTG 練習用プロキシPDF作成")
+
+deck_text = st.text_area(
+    "デッキリストを入力（英語・日本語 / `(SET) 番号` 付き形式も可）",
+    height=220,
+    placeholder="4 Primeval Titan\n2 Amulet of Vigor (WWK) 121\n2 精力の護符\n2 Forest\n2 森",
+)
+
+col1, col2 = st.columns(2)
+with col1:
+    exclude_basics = st.checkbox("基本土地を除外する", value=True)
+    include_back = st.checkbox("両面カードの裏面も印刷", value=True)
+with col2:
+    draw_marks = st.checkbox("切り取りガイド線を入れる", value=True)
+    compress_jpeg = st.checkbox("軽量化（コンビニ印刷推奨）", value=True)
+
+parsed_deck, skipped_basics_preview = parse_decklist(deck_text, exclude_basics)
+unique_card_names: list[str] = []
+seen_keys: set[str] = set()
+for _, name, _, _ in parsed_deck:
+    key = name.lower()
+    if key not in seen_keys:
+        seen_keys.add(key)
+        unique_card_names.append(name)
+
+# --- 再録・絵違い選択セクション ---
+st.divider()
+st.subheader("再録・絵違いの選択（任意）")
+st.caption("未指定のカードは最新の日本語版（なければ英語版）、リストに `(SET) 番号` がある場合はそのプリントを自動使用します。")
+
+g_col1, g_col2 = st.columns([2, 1], vertical_alignment="bottom")
+with g_col1:
+    if unique_card_names:
+        gallery_input_name = st.selectbox(
+            "絵柄を選ぶカード（デッキリストから選択）",
+            options=unique_card_names,
+            format_func=lambda n: (
+                f"{n} ★ {selected_prints[n.lower()]['label']}"
+                if n.lower() in selected_prints
+                else n
+            ),
+        )
+    else:
+        gallery_input_name = st.text_input(
+            "絵柄を選ぶカード（未入力時は Primeval Titan）",
+            placeholder="Primeval Titan",
+        )
+with g_col2:
+    fetch_prints_btn = st.button("絵柄候補を取得", use_container_width=True)
+
+if fetch_prints_btn:
+    target = (gallery_input_name or "").strip() or "Primeval Titan"
+    st.session_state["gallery_target_name"] = target
+    with st.spinner(f"再録・絵違いを取得中: {target}"):
+        try:
+            prints = fetch_all_prints(target)
+            if not prints:
+                st.error(f"カードが見つかりませんでした: {target}")
+        except requests.RequestException as e:
+            st.error(f"絵柄一覧の取得に失敗しました: {e}")
+
+active_gallery_name = st.session_state["gallery_target_name"]
+if active_gallery_name:
+    try:
+        all_prints = fetch_all_prints(active_gallery_name)
+    except requests.RequestException as e:
+        all_prints = ()
+        st.error(f"絵柄一覧の取得に失敗しました: {e}")
+
+    if all_prints:
+        active_key = active_gallery_name.lower()
+        current_sel = selected_prints.get(active_key)
+
+        f_col1, f_col2, f_col3 = st.columns([2, 1.5, 1])
+        with f_col1:
+            lang_mode = st.radio(
+                "表示言語",
+                [
+                    "各絵柄で日本語優先（英語限定アート含む）",
+                    "日本語版のみ",
+                    "英語版も含めてすべて表示",
+                ],
+                horizontal=False,
+            )
+        with f_col2:
+            print_filter_text = st.text_input(
+                "絞り込み（セット・番号・絵師・仕様）",
+                placeholder="例: SLD, ボーダーレス, 旧枠",
+            )
+        with f_col3:
+            per_page = st.selectbox("表示件数", [12, 24, 48, "すべて"], index=0)
+
+        filtered = filter_prints(all_prints, lang_mode)
+        if print_filter_text.strip():
+            kw = print_filter_text.strip().lower()
+            filtered = [p for p in filtered if kw in p["search_blob"]]
+
+        header_col1, header_col2 = st.columns([3, 1], vertical_alignment="center")
+        with header_col1:
+            st.markdown(
+                f"**{active_gallery_name}** の候補: {len(filtered)} 件"
+                + (f"（現在: `{current_sel['label']}`）" if current_sel else "（現在: 自動選択）")
+            )
+        with header_col2:
+            if current_sel and st.button(
+                "自動選択に戻す", key=f"reset_{active_key}", use_container_width=True
+            ):
+                selected_prints.pop(active_key, None)
+                st.rerun()
+
+        if not filtered:
+            st.info("条件に一致するプリントがありません。言語設定や絞り込み条件を変えてください。")
+        else:
+            if per_page == "すべて":
+                page_prints = filtered
+            else:
+                total_pages = (len(filtered) + per_page - 1) // per_page
+                page_num = 1
+                if total_pages > 1:
+                    page_num = st.number_input(
+                        f"ページ（全 {total_pages} ページ）",
+                        min_value=1,
+                        max_value=total_pages,
+                        value=1,
+                        step=1,
+                    )
+                start = (page_num - 1) * per_page
+                page_prints = filtered[start : start + per_page]
+
+            cols_per_row = 4
+            for row_start in range(0, len(page_prints), cols_per_row):
+                row_cols = st.columns(cols_per_row)
+                for offset, p in enumerate(page_prints[row_start : row_start + cols_per_row]):
+                    with row_cols[offset]:
+                        st.image(p["thumb_url"], use_container_width=True)
+                        caption_lines = [p["label"]]
+                        if p["tags"]:
+                            caption_lines.append(" / ".join(p["tags"]))
+                        if p["artist"]:
+                            caption_lines.append(f"Art: {p['artist']}")
+                        st.caption("  \n".join(caption_lines))
+
+                        is_selected = current_sel and current_sel["id"] == p["id"]
+                        btn_label = "✓ 選択中" if is_selected else "この絵柄を使う"
+                        if st.button(
+                            btn_label,
+                            key=f"pick_{active_key}_{p['id']}",
+                            type="primary" if is_selected else "secondary",
+                            use_container_width=True,
+                        ):
+                            selected_prints[active_key] = {
+                                **p,
+                                "display_name": active_gallery_name,
+                            }
+                            try:
+                                raw = download_image_bytes(p["png_urls"][0])
+                                st.session_state["preview_card"] = {
+                                    "name": active_gallery_name,
+                                    "label": p["label"],
+                                    "raw_bytes": raw,
+                                }
+                            except requests.RequestException:
+                                pass
+                            st.rerun()
+
+if selected_prints:
+    with st.expander(f"カスタム絵柄を指定中のカード（{len(selected_prints)} 種）", expanded=False):
+        for k, info in list(selected_prints.items()):
+            s_col1, s_col2 = st.columns([4, 1], vertical_alignment="center")
+            with s_col1:
+                tag_suffix = f"（{' / '.join(info['tags'])}）" if info["tags"] else ""
+                st.write(f"**{info['display_name']}** → `{info['label']}` {tag_suffix}")
+            with s_col2:
+                if st.button("解除", key=f"remove_{k}", use_container_width=True):
+                    selected_prints.pop(k, None)
+                    st.rerun()
+        if st.button("カスタム絵柄をすべて解除"):
+            selected_prints.clear()
+            st.rerun()
+
+# --- 透かし設定・プレビューセクション ---
+st.divider()
+st.subheader("透かし設定・プレビュー")
+add_watermark = st.checkbox("カードに 'PROXY' の透かしを入れる", value=True)
+if add_watermark:
+    w_col1, w_col2 = st.columns(2)
+    with w_col1:
+        watermark_pos = st.radio(
+            "透かしの位置",
+            ["アート枠（テキスト回避）", "カード中央（斜め）"],
+            horizontal=True,
+        )
+    with w_col2:
+        watermark_alpha = st.slider(
+            "透かしの濃さ（透明度）",
+            min_value=0.10,
+            max_value=0.60,
+            value=0.25,
+            step=0.05,
+        )
+else:
+    watermark_pos = "アート枠（テキスト回避）"
+    watermark_alpha = 0.25
+
+default_preview_name = unique_card_names[0] if unique_card_names else "Primeval Titan"
+
+p_col1, p_col2 = st.columns([2, 1], vertical_alignment="bottom")
+with p_col1:
+    preview_card_input = st.text_input(
+        "プレビュー対象カード（空欄ならリスト先頭 / 未入力時は Primeval Titan）",
+        placeholder=default_preview_name,
+    )
+with p_col2:
+    load_preview_btn = st.button("1枚プレビューを取得", use_container_width=True)
+
+target_preview_name = preview_card_input.strip() or default_preview_name
+
+if load_preview_btn:
+    with st.spinner(f"プレビュー画像を取得中: {target_preview_name}"):
+        try:
+            custom = selected_prints.get(target_preview_name.lower())
+            if custom:
+                chosen_print = custom
+            else:
+                chosen_print = pick_default_print(fetch_all_prints(target_preview_name))
+
+            if not chosen_print:
+                st.session_state["preview_card"] = None
+                st.error(f"プレビュー用カードが見つかりませんでした: {target_preview_name}")
+            else:
+                raw_bytes = download_image_bytes(chosen_print["png_urls"][0])
+                st.session_state["preview_card"] = {
+                    "name": target_preview_name,
+                    "label": chosen_print["label"],
+                    "raw_bytes": raw_bytes,
+                }
+        except requests.RequestException as e:
+            st.error(f"画像の取得に失敗しました: {e}")
+
+preview_card = st.session_state.get("preview_card")
+if preview_card:
+    preview_img = render_watermark_preview(
+        preview_card["raw_bytes"],
+        add_watermark=add_watermark,
+        position=watermark_pos,
+        alpha=watermark_alpha,
+        compress_jpeg=compress_jpeg,
+    )
+    state_label = (
+        f"{watermark_pos} / 濃さ {watermark_alpha:.2f}"
+        if add_watermark
+        else "透かしなし"
+    )
+    st.image(
+        preview_img,
+        caption=f"プレビュー: {preview_card['name']} {preview_card.get('label', '')}（{state_label}）",
+        width=320,
+    )
+    st.caption(
+        "※プレビューはPillow描画のため、PDF側（ReportLabのHelvetica-Boldベクター描画）とフォント形状・輪郭の細部がわずかに異なる場合があります。"
+    )
+
+# --- PDF生成 ---
+st.divider()
+if st.button("PDFを生成", type="primary"):
+    parsed, skipped_basics = parse_decklist(deck_text, exclude_basics)
+    if not parsed:
+        st.warning("印刷対象のカードが見つかりませんでした。")
+    else:
+        progress = st.progress(0)
+        status = st.empty()
+        pdf_images = []
+        not_found = []
+        reader_cache: dict[tuple[str, ...], list[ImageReader]] = {}
+
+        for i, (count, name, set_code, collector_number) in enumerate(parsed):
+            status.text(f"取得中 ({i + 1}/{len(parsed)}): {name}")
+            try:
+                custom = selected_prints.get(name.lower())
+                chosen_print = None
+
+                if custom:
+                    chosen_print = custom
+                elif set_code and collector_number:
+                    chosen_print = fetch_print_by_set_number(set_code, collector_number)
+
+                if not chosen_print:
+                    chosen_print = pick_default_print(fetch_all_prints(name))
+
+                if not chosen_print:
+                    not_found.append(name)
+                else:
+                    urls = (
+                        chosen_print["png_urls"]
+                        if include_back
+                        else chosen_print["png_urls"][:1]
+                    )
+                    if urls not in reader_cache:
+                        reader_cache[urls] = [
+                            build_image_reader(download_image_bytes(u), compress_jpeg)
+                            for u in urls
+                        ]
+                    for _ in range(count):
+                        pdf_images.extend(reader_cache[urls])
+            except requests.RequestException:
+                not_found.append(name)
+
+            progress.progress((i + 1) / len(parsed))
+
+        status.text("PDFを生成中...")
+        pdf_bytes = generate_pdf(
+            pdf_images,
+            draw_marks=draw_marks,
+            add_watermark=add_watermark,
+            watermark_pos=watermark_pos,
+            watermark_alpha=watermark_alpha,
+        )
+        size_mb = len(pdf_bytes) / (1024 * 1024)
+        pages = (len(pdf_images) + 8) // 9
+
+        if not_found:
+            st.error(f"取得できなかったカード: {', '.join(not_found)}")
+
+        msg = f"完了！ 全 {len(pdf_images)} 枚 / {pages} ページ（{size_mb:.2f} MB）"
+        if skipped_basics > 0:
+            msg += f" ※基本土地 {skipped_basics} 枚を除外"
+        st.success(msg)
+
+        st.download_button(
+            "PDFをダウンロード",
+            data=pdf_bytes,
+            file_name="mtg_proxies.pdf",
+            mime="application/pdf",
+        )
