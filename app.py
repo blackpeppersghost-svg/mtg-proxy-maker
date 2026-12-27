@@ -26,6 +26,35 @@ BASIC_LANDS = {
     "平地", "島", "沼", "山", "森",
 }
 
+ALT_FRAME_EFFECTS = {
+    "showcase", "extendedart", "etched", "inverted", "shatteredglass", "textless",
+}
+
+ALT_PROMO_TYPES = {
+    "boosterfun", "universesbeyond", "serialized", "textured", "halofoil",
+    "confetti", "raisedfoil", "fracturefoil", "manafoil", "galaxyfoil",
+    "stepandcompleat", "oilslick", "gilded", "surgefoil", "doublerainbow",
+    "concept", "firstplacefoil", "ripplefoil", "silverfoil", "poster",
+    "dossier", "magnified", "scroll", "stamped", "prerelease", "promopack",
+    "judgegift", "buyabox", "bundle", "boxtopper", "fnm", "gameday",
+    "storechampionship", "sch", "arenaleague", "playerrewards", "release",
+    "launch",
+}
+
+REGULAR_SET_TYPES = {
+    "expansion", "core", "masters", "draft_innovation", "commander",
+}
+
+SET_TYPE_RANK = {
+    "expansion": 3,
+    "core": 3,
+    "masters": 3,
+    "draft_innovation": 2,
+    "commander": 1,
+}
+
+NON_CARD_LAYOUTS = {"art_series", "token", "double_faced_token", "emblem"}
+
 
 def get_watermark_params(position: str) -> dict:
     """PDF描画とプレビュー画像で共通の透かし配置パラメータを返す"""
@@ -89,20 +118,66 @@ def extract_face_urls(card_obj: dict, size: str = "png") -> tuple[str, ...]:
 
 
 def normalize_print_info(c: dict) -> dict | None:
-    """ScryfallのカードJSONから表示・出力に必要な情報を整理"""
-    if c.get("image_status") == "missing":
+    """ScryfallのカードJSONから表示・出力・通常版判定に必要な情報を整理"""
+    if (
+        c.get("image_status") == "missing"
+        or c.get("oversized")
+        or c.get("digital")
+        or c.get("layout") in NON_CARD_LAYOUTS
+    ):
         return None
+
     png_urls = extract_face_urls(c, "png")
     thumb_urls = extract_face_urls(c, "normal")
     if not png_urls or not thumb_urls:
         return None
 
+    border_color = c.get("border_color") or ""
+    frame = c.get("frame") or ""
+    frame_effects = set(c.get("frame_effects") or [])
+    promo_types = set(c.get("promo_types") or [])
+    set_type = c.get("set_type") or ""
+    security_stamp = c.get("security_stamp") or ""
+    finishes = c.get("finishes") or []
+    image_status = c.get("image_status") or ""
+
+    is_textless = bool(c.get("textless"))
+    is_variation = bool(c.get("variation"))
+    is_reversible = c.get("layout") == "reversible_card"
+    is_ub_or_acorn = (
+        security_stamp in ("triangle", "acorn")
+        or "universesbeyond" in promo_types
+    )
+    has_alt_frame = bool(frame_effects & ALT_FRAME_EFFECTS)
+    has_alt_promo_type = bool(promo_types & ALT_PROMO_TYPES)
+    is_modern_frame = frame in ("2015", "2003")
+
+    is_standard_treatment = (
+        not c.get("promo")
+        and not has_alt_promo_type
+        and not c.get("full_art")
+        and not has_alt_frame
+        and not is_textless
+        and not is_variation
+        and not is_reversible
+        and border_color in ("black", "white")
+        and set_type in REGULAR_SET_TYPES
+        and not is_ub_or_acorn
+    )
+    is_regular = is_standard_treatment and is_modern_frame
+    is_usable = (image_status != "placeholder") and (not is_textless)
+
     tags = []
-    if c.get("border_color") == "borderless":
+    if is_regular:
+        tags.append("通常版")
+    if border_color == "borderless":
         tags.append("ボーダーレス")
+    elif border_color == "white":
+        tags.append("白枠")
+    elif border_color == "gold":
+        tags.append("金枠")
     if c.get("full_art"):
         tags.append("フルアート")
-    frame_effects = c.get("frame_effects") or []
     if "showcase" in frame_effects:
         tags.append("ショーケース")
     if "extendedart" in frame_effects:
@@ -111,11 +186,22 @@ def normalize_print_info(c: dict) -> dict | None:
         tags.append("エッチング")
     if "inverted" in frame_effects:
         tags.append("反転")
-    if c.get("frame") in ("1993", "1997"):
+    if "shatteredglass" in frame_effects:
+        tags.append("別フレーム")
+    if is_textless:
+        tags.append("テキストなし")
+    if frame in ("1993", "1997"):
         tags.append("旧枠")
     if c.get("promo"):
         tags.append("プロモ")
-    image_status = c.get("image_status", "")
+    if is_variation:
+        tags.append("別アート")
+    if is_reversible:
+        tags.append("両面別アート")
+    if set_type not in REGULAR_SET_TYPES:
+        tags.append("特殊セット")
+    if is_ub_or_acorn:
+        tags.append("コラボ・特殊枠")
     if image_status == "lowres":
         tags.append("低解像度")
     elif image_status == "placeholder":
@@ -126,6 +212,8 @@ def normalize_print_info(c: dict) -> dict | None:
     set_code = (c.get("set") or "").upper()
     set_name = c.get("set_name") or ""
     collector_number = str(c.get("collector_number") or "")
+    num_match = re.match(r"(\d+)", collector_number)
+    collector_num_int = int(num_match.group(1)) if num_match else 999999
     released_at = c.get("released_at") or ""
     artist = c.get("artist") or ""
 
@@ -139,11 +227,21 @@ def normalize_print_info(c: dict) -> dict | None:
         "id": c.get("id", f"{set_code}_{collector_number}_{lang}"),
         "set_code": set_code,
         "set_name": set_name,
+        "set_type_rank": SET_TYPE_RANK.get(set_type, 0),
         "collector_number": collector_number,
+        "collector_num_int": collector_num_int,
         "released_at": released_at,
         "lang": lang,
         "lang_label": lang_label,
         "artist": artist,
+        "border_color": border_color,
+        "frame": frame,
+        "is_modern_frame": is_modern_frame,
+        "is_standard_treatment": is_standard_treatment,
+        "is_regular": is_regular,
+        "is_usable": is_usable,
+        "is_booster": bool(c.get("booster")),
+        "has_nonfoil": "nonfoil" in finishes,
         "tags": tags,
         "image_status": image_status,
         "thumb_url": thumb_urls[0],
@@ -262,16 +360,19 @@ def fetch_print_by_set_number(set_code: str, collector_number: str) -> dict | No
     return None
 
 
-def filter_prints(prints: tuple[dict, ...], lang_mode: str) -> list[dict]:
-    """言語設定に応じてプリント候補を絞り込み・重複整理"""
-    if lang_mode == "日本語版のみ":
-        return [p for p in prints if p["lang"] == "ja"]
-    if lang_mode == "英語版も含めてすべて表示":
-        return list(prints)
+def filter_prints(
+    prints: tuple[dict, ...], lang_mode: str, only_regular: bool = False
+) -> list[dict]:
+    """言語設定・通常版絞り込みに応じてプリント候補を整理"""
+    target = [p for p in prints if p["is_regular"]] if only_regular else list(prints)
 
-    # 同一セット＋番号は日本語版を優先しつつ、英語限定アートも残す
+    if lang_mode == "日本語版のみ":
+        return [p for p in target if p["lang"] == "ja"]
+    if lang_mode == "英語版も含めてすべて表示":
+        return target
+
     grouped: dict[tuple[str, str], dict] = {}
-    for p in prints:
+    for p in target:
         gk = (p["set_code"], p["collector_number"])
         existing = grouped.get(gk)
         if existing is None:
@@ -289,25 +390,34 @@ def filter_prints(prints: tuple[dict, ...], lang_mode: str) -> list[dict]:
             grouped[gk] = p
     return sorted(
         grouped.values(),
-        key=lambda x: (x["released_at"], x["lang"] == "ja"),
+        key=lambda x: (x["released_at"], x["is_regular"], x["lang"] == "ja"),
         reverse=True,
     )
 
 
+def default_print_sort_key(p: dict) -> tuple:
+    """自動選択用の優先順位（大きいタプルほど優先）"""
+    return (
+        p["is_usable"],                  # 仮画像・テキストなしを回避
+        p["is_standard_treatment"],      # 通常仕様（非プロモ・非特殊枠・非特殊セット等）
+        p["lang"] == "ja",               # 日本語版優先
+        p["is_modern_frame"],            # モダン通常枠（2015 / 2003）優先
+        p["border_color"] == "black",    # 黒枠を白枠より優先
+        p["frame"] == "2015",            # 2015枠を2003枠より優先
+        p["set_type_rank"],              # 通常ブースター系 > draft_innovation > commander
+        p["image_status"] == "highres_scan",
+        p["has_nonfoil"],                # 非Foil収録ありを優先
+        p["is_booster"],                 # ブースター収録品を優先
+        p["released_at"],                # 発売日が新しい順
+        -p["collector_num_int"],         # 同一セット内は若い番号の通常枠を優先
+    )
+
+
 def pick_default_print(prints: tuple[dict, ...]) -> dict | None:
-    """自動選択時：最新の日本語実画像を優先し、なければ英語版へフォールバック"""
+    """自動選択時：通常版・日本語版・モダン枠・高解像度を優先"""
     if not prints:
         return None
-    for pred in (
-        lambda p: p["lang"] == "ja" and p["image_status"] != "placeholder",
-        lambda p: p["lang"] == "ja",
-        lambda p: p["image_status"] != "placeholder",
-        lambda p: True,
-    ):
-        for p in prints:
-            if pred(p):
-                return p
-    return None
+    return max(prints, key=default_print_sort_key)
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -559,7 +669,10 @@ for _, name, _, _ in parsed_deck:
 # --- 再録・絵違い選択セクション ---
 st.divider()
 st.subheader("再録・絵違いの選択（任意）")
-st.caption("未指定のカードは最新の日本語版（なければ英語版）、リストに `(SET) 番号` がある場合はそのプリントを自動使用します。")
+st.caption(
+    "未指定のカードは通常版・日本語版（最新・高解像度優先）を自動選択します。"
+    "リストに `(SET) 番号` がある場合はそのプリントを使用します。"
+)
 
 g_col1, g_col2 = st.columns([2, 1], vertical_alignment="bottom")
 with g_col1:
@@ -603,6 +716,7 @@ if active_gallery_name:
     if all_prints:
         active_key = active_gallery_name.lower()
         current_sel = selected_prints.get(active_key)
+        auto_default = pick_default_print(all_prints)
 
         f_col1, f_col2, f_col3 = st.columns([2, 1.5, 1])
         with f_col1:
@@ -618,22 +732,29 @@ if active_gallery_name:
         with f_col2:
             print_filter_text = st.text_input(
                 "絞り込み（セット・番号・絵師・仕様）",
-                placeholder="例: SLD, ボーダーレス, 旧枠",
+                placeholder="例: 通常版, SLD, ボーダーレス, 旧枠",
             )
+            only_regular = st.checkbox("通常版のみ表示", value=False)
         with f_col3:
             per_page = st.selectbox("表示件数", [12, 24, 48, "すべて"], index=0)
 
-        filtered = filter_prints(all_prints, lang_mode)
+        filtered = filter_prints(all_prints, lang_mode, only_regular=only_regular)
         if print_filter_text.strip():
             kw = print_filter_text.strip().lower()
             filtered = [p for p in filtered if kw in p["search_blob"]]
 
         header_col1, header_col2 = st.columns([3, 1], vertical_alignment="center")
         with header_col1:
-            st.markdown(
-                f"**{active_gallery_name}** の候補: {len(filtered)} 件"
-                + (f"（現在: `{current_sel['label']}`）" if current_sel else "（現在: 自動選択）")
+            status_text = (
+                f"手動指定: `{current_sel['label']}`"
+                if current_sel
+                else (
+                    f"自動選択: `{auto_default['label']}`"
+                    if auto_default
+                    else "自動選択"
+                )
             )
+            st.markdown(f"**{active_gallery_name}** の候補: {len(filtered)} 件（{status_text}）")
         with header_col2:
             if current_sel and st.button(
                 "自動選択に戻す", key=f"reset_{active_key}", use_container_width=True
@@ -666,7 +787,9 @@ if active_gallery_name:
                 for offset, p in enumerate(page_prints[row_start : row_start + cols_per_row]):
                     with row_cols[offset]:
                         st.image(p["thumb_url"], use_container_width=True)
-                        caption_lines = [p["label"]]
+                        is_auto_pick = auto_default and auto_default["id"] == p["id"]
+                        first_line = f"{p['label']} **[自動選択]**" if is_auto_pick else p["label"]
+                        caption_lines = [first_line]
                         if p["tags"]:
                             caption_lines.append(" / ".join(p["tags"]))
                         if p["artist"]:
