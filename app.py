@@ -1,13 +1,14 @@
 import io
 import os
 import re
+import threading
 import time
 from urllib.parse import quote
 
 import reportlab
 import requests
 import streamlit as st
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, UnidentifiedImageError
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
@@ -19,7 +20,21 @@ PAGE_W, PAGE_H = A4
 MARGIN_X = (PAGE_W - CARD_W * 3) / 2
 MARGIN_Y = (PAGE_H - CARD_H * 3) / 2
 
-HEADERS = {"User-Agent": "MTGProxyMaker/1.0"}
+API_HEADERS = {
+    "User-Agent": "MTGProxyMaker/1.2",
+    "Accept": "application/json;q=0.9,*/*;q=0.8",
+}
+IMG_HEADERS = {
+    "User-Agent": "MTGProxyMaker/1.2",
+    "Accept": "image/*,*/*;q=0.8",
+}
+
+_thread_local = threading.local()
+_rate_lock = threading.Lock()
+_last_request_ts = {"api": 0.0, "img": 0.0}
+
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+JAPANESE_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
 BASIC_LANDS = {
     "plains", "island", "swamp", "mountain", "forest",
@@ -56,6 +71,155 @@ SET_TYPE_RANK = {
 NON_CARD_LAYOUTS = {"art_series", "token", "double_faced_token", "emblem"}
 
 
+class ScryfallAPIError(Exception):
+    """通信エラー・レート制限・破損画像など、カード未発見（404）以外の取得失敗"""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _get_session() -> requests.Session:
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_local.session = session
+    return session
+
+
+def _wait_for_slot(bucket: str, min_interval: float) -> None:
+    with _rate_lock:
+        now = time.monotonic()
+        target = max(now, _last_request_ts[bucket] + min_interval)
+        _last_request_ts[bucket] = target
+        wait = target - now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _extend_cooldown(bucket: str, wait_sec: float, min_interval: float) -> None:
+    """次回 _wait_for_slot が正確に wait_sec 秒待機するようスロットを先送り"""
+    with _rate_lock:
+        target = time.monotonic() + max(0.0, wait_sec - min_interval)
+        if target > _last_request_ts[bucket]:
+            _last_request_ts[bucket] = target
+
+
+def _parse_retry_after(header_value: str | None, attempt: int) -> float:
+    default_wait = min(15.0, 1.5 * (2 ** attempt))
+    if not header_value:
+        return default_wait
+    try:
+        parsed = float(header_value.strip())
+        return min(max(parsed, 0.5), 20.0)
+    except ValueError:
+        return default_wait
+
+
+def scryfall_request(
+    method: str,
+    url: str,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout: int = 15,
+    max_retries: int = 4,
+    bucket: str = "api",
+    accept_json: bool = True,
+) -> requests.Response:
+    """レート制御と429/5xx自動リトライ付きのHTTPリクエスト"""
+    headers = API_HEADERS if accept_json else IMG_HEADERS
+    min_interval = 0.20 if bucket == "api" else 0.05
+    session = _get_session()
+    last_error = "不明なエラー"
+    last_status = None
+
+    for attempt in range(max_retries + 1):
+        _wait_for_slot(bucket, min_interval)
+        try:
+            r = session.request(
+                method,
+                url,
+                params=params,
+                json=json_body,
+                headers=headers,
+                timeout=timeout,
+            )
+        except requests.RequestException as e:
+            last_error = f"通信エラー: {type(e).__name__}"
+            if attempt >= max_retries:
+                raise ScryfallAPIError(last_error) from e
+            wait_sec = min(15.0, 1.5 * (2 ** attempt))
+            _extend_cooldown(bucket, wait_sec, min_interval)
+            continue
+
+        if r.status_code in (200, 400, 404):
+            return r
+
+        last_status = r.status_code
+        if r.status_code in RETRYABLE_STATUS_CODES:
+            reason = (
+                "レート制限 (HTTP 429)"
+                if r.status_code == 429
+                else f"サーバーエラー (HTTP {r.status_code})"
+            )
+            last_error = reason
+            if attempt >= max_retries:
+                raise ScryfallAPIError(last_error, last_status)
+            wait_sec = _parse_retry_after(r.headers.get("Retry-After"), attempt)
+            _extend_cooldown(bucket, wait_sec, min_interval)
+            continue
+
+        raise ScryfallAPIError(f"HTTP {r.status_code}", r.status_code)
+
+    raise ScryfallAPIError(last_error, last_status)
+
+
+def scryfall_get(
+    url: str,
+    params: dict | None = None,
+    timeout: int = 15,
+    max_retries: int = 4,
+    bucket: str = "api",
+    accept_json: bool = True,
+) -> requests.Response:
+    return scryfall_request(
+        "GET",
+        url,
+        params=params,
+        timeout=timeout,
+        max_retries=max_retries,
+        bucket=bucket,
+        accept_json=accept_json,
+    )
+
+
+def append_unique(lst: list[str], item: str) -> None:
+    if item not in lst:
+        lst.append(item)
+
+
+def normalize_card_name(name: str) -> str:
+    """スマートクォートや全角スペースなどの表記ゆれを正規化"""
+    trans = str.maketrans(
+        {
+            "\u2018": "'",
+            "\u2019": "'",
+            "\u02bc": "'",
+            "\uff07": "'",
+            "\u201c": '"',
+            "\u201d": '"',
+            "\uff02": '"',
+            "\u3000": " ",
+        }
+    )
+    return re.sub(r"\s+", " ", name.translate(trans)).strip()
+
+
+def is_japanese_text(text: str) -> bool:
+    """ひらがな・カタカナ・漢字を含むかで日本語カード名か判定"""
+    return bool(JAPANESE_CHAR_RE.search(text))
+
+
 def get_watermark_params(position: str) -> dict:
     """PDF描画とプレビュー画像で共通の透かし配置パラメータを返す"""
     if position == "アート枠（テキスト回避）":
@@ -69,21 +233,23 @@ def parse_decklist(
     """デッキリストを (枚数, カード名, セットコード, コレクター番号) に変換"""
     cards = []
     skipped_basics = 0
-    for line in text.splitlines():
-        line = line.strip()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         if line.lower().startswith(
             ("//", "#", "deck", "sideboard", "commander", "companion")
         ) or line.startswith(("デッキ", "サイドボード")):
             continue
+        # MTGO形式の "SB: 2 Dismember" に対応
+        line = re.sub(r"^SB:\s*", "", line, flags=re.IGNORECASE)
         m = re.match(
             r"^(\d+)x?\s+(.+?)(?:\s+\(([A-Za-z0-9]+)\)\s+([A-Za-z0-9★\-]+).*)?$",
             line,
         )
         if m:
             count = int(m.group(1))
-            name = m.group(2).strip()
+            name = normalize_card_name(m.group(2))
             set_code = m.group(3).upper() if m.group(3) else None
             collector_number = m.group(4) if m.group(4) else None
             if exclude_basics and name.lower() in BASIC_LANDS:
@@ -275,36 +441,66 @@ def normalize_print_info(c: dict) -> dict | None:
     }
 
 
+def batch_resolve_english_oracles(card_names: list[str]) -> dict[str, tuple[str | None, dict]]:
+    """英語カード名のリストを /cards/collection で75件ずつ一括解決しAPIコール数を削減"""
+    unique_en = []
+    seen = set()
+    for n in card_names:
+        norm = normalize_card_name(n)
+        key = norm.lower()
+        if norm and not is_japanese_text(norm) and key not in seen:
+            seen.add(key)
+            unique_en.append(norm)
+
+    resolved: dict[str, tuple[str | None, dict]] = {}
+    for start in range(0, len(unique_en), 75):
+        chunk = unique_en[start : start + 75]
+        identifiers = [{"name": n} for n in chunk]
+        r = scryfall_request(
+            "POST",
+            "https://api.scryfall.com/cards/collection",
+            json_body={"identifiers": identifiers},
+            timeout=20,
+        )
+        if r.status_code != 200:
+            continue
+        for c in r.json().get("data", []):
+            oid = c.get("oracle_id")
+            full_name = normalize_card_name(c.get("name") or "").lower()
+            if full_name:
+                resolved[full_name] = (oid, c)
+            for face in c.get("card_faces") or []:
+                face_name = normalize_card_name(face.get("name") or "").lower()
+                if face_name and face_name not in resolved:
+                    resolved[face_name] = (oid, c)
+    return resolved
+
+
 def resolve_card_oracle(card_name: str) -> tuple[str | None, dict | None]:
     """カード名（英語・日本語）から oracle_id と基準カードオブジェクトを取得"""
-    is_ascii = all(ord(c) < 128 for c in card_name)
+    norm_name = normalize_card_name(card_name)
     card_obj = None
 
-    if is_ascii:
-        r = requests.get(
+    if not is_japanese_text(norm_name):
+        r = scryfall_get(
             "https://api.scryfall.com/cards/named",
-            params={"fuzzy": card_name},
-            headers=HEADERS,
-            timeout=10,
+            params={"fuzzy": norm_name},
         )
         if r.status_code == 200:
             card_obj = r.json()
     else:
-        candidates = [card_name]
-        if "//" in card_name:
-            candidates.append(card_name.split("//")[0].strip())
+        candidates = [norm_name]
+        if "//" in norm_name:
+            candidates.append(norm_name.split("//")[0].strip())
         for query_name in candidates:
             for q in (f'lang:ja !"{query_name}"', f'lang:ja "{query_name}"'):
-                r = requests.get(
+                r = scryfall_get(
                     "https://api.scryfall.com/cards/search",
                     params={"q": q, "include_multilingual": "true"},
-                    headers=HEADERS,
-                    timeout=10,
                 )
                 if r.status_code == 200 and r.json().get("data"):
                     card_obj = r.json()["data"][0]
                     break
-                time.sleep(0.1)
             if card_obj:
                 break
 
@@ -313,21 +509,11 @@ def resolve_card_oracle(card_name: str) -> tuple[str | None, dict | None]:
     return card_obj.get("oracle_id"), card_obj
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
-def fetch_all_prints(card_name: str) -> tuple[dict, ...]:
-    """指定カードの再録・絵違い一覧（日本語版＋英語版）を新しい順で取得"""
-    oracle_id, base_card = resolve_card_oracle(card_name)
-    time.sleep(0.1)
-
-    if not base_card:
-        return ()
-
-    if not oracle_id:
-        single = normalize_print_info(base_card)
-        return (single,) if single else ()
-
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=300)
+def fetch_prints_by_oracle_id(oracle_id: str) -> tuple[dict, ...]:
+    """oracle_id から再録・絵違い一覧（日本語版＋英語版）を取得"""
     url = "https://api.scryfall.com/cards/search"
-    params = {
+    params: dict | None = {
         "q": f"oracleid:{oracle_id} (lang:ja OR lang:en)",
         "unique": "prints",
         "order": "released",
@@ -337,35 +523,41 @@ def fetch_all_prints(card_name: str) -> tuple[dict, ...]:
 
     raw_cards = []
     for _ in range(5):  # 175件/ページ × 最大5ページ
-        if params is not None:
-            r = requests.get(url, params=params, headers=HEADERS, timeout=15)
-            params = None
-        else:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-        if r.status_code != 200:
+        r = scryfall_get(url, params=params)
+        params = None
+        if r.status_code in (400, 404):
             break
+        if r.status_code != 200:
+            raise ScryfallAPIError(f"検索エラー (HTTP {r.status_code})", r.status_code)
         data = r.json()
         raw_cards.extend(data.get("data", []))
         if not data.get("has_more") or not data.get("next_page"):
             break
         url = data["next_page"]
-        time.sleep(0.1)
 
     prints = []
     for c in raw_cards:
         info = normalize_print_info(c)
         if info:
             prints.append(info)
-
-    if not prints:
-        single = normalize_print_info(base_card)
-        if single:
-            prints.append(single)
-
     return tuple(prints)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=300)
+def fetch_all_prints(card_name: str) -> tuple[dict, ...]:
+    """カード名から再録・絵違い一覧を取得（エラー時は例外送出してキャッシュしない）"""
+    oracle_id, base_card = resolve_card_oracle(card_name)
+    if not base_card:
+        return ()
+    if oracle_id:
+        prints = fetch_prints_by_oracle_id(oracle_id)
+        if prints:
+            return prints
+    single = normalize_print_info(base_card)
+    return (single,) if single else ()
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=300)
 def fetch_prints_by_set_number(
     set_code: str, collector_number: str
 ) -> tuple[dict, ...]:
@@ -375,22 +567,19 @@ def fetch_prints_by_set_number(
     found = []
     seen_ids = set()
     for suffix in ("/ja", ""):
-        r = requests.get(
-            f"https://api.scryfall.com/cards/{sc}/{cn}{suffix}",
-            headers=HEADERS,
-            timeout=10,
-        )
+        r = scryfall_get(f"https://api.scryfall.com/cards/{sc}/{cn}{suffix}")
         if r.status_code == 200:
             info = normalize_print_info(r.json())
             if info and info["id"] not in seen_ids:
                 seen_ids.add(info["id"])
                 found.append(info)
-        time.sleep(0.1)
+        elif r.status_code in (400, 404):
+            continue
     return tuple(found)
 
 
 def default_print_sort_key(
-    p: dict, prefer_ja_over_highres: bool = False
+    p: dict, prefer_ja_over_highres: bool = True
 ) -> tuple:
     """自動選択用の優先順位（大きいタプルほど優先）"""
     if prefer_ja_over_highres:
@@ -401,11 +590,12 @@ def default_print_sort_key(
     return (
         p["is_usable"],                  # 仮画像・テキストなしを回避
         p["is_standard_treatment"],      # 通常仕様（非プロモ・非特殊枠・非特殊セット等）
-        *priority_fields,                # デフォルト: 高画質・PNG -> 日本語優先
+        *priority_fields,                # デフォルト: 日本語 -> 高画質 -> PNG
         p["is_modern_frame"],            # モダン通常枠（2015 / 2003）優先
         p["border_color"] == "black",    # 黒枠を白枠より優先
         p["frame"] == "2015",            # 2015枠を2003枠より優先
         p["set_type_rank"],              # 通常ブースター系 > draft_innovation > commander
+        p["set_code"] != "PLST",         # The List（PLST）より通常収録を優先
         p["has_nonfoil"],                # 非Foil収録ありを優先
         p["is_booster"],                 # ブースター収録品を優先
         p["released_at"],                # 発売日が新しい順
@@ -414,9 +604,9 @@ def default_print_sort_key(
 
 
 def pick_default_print(
-    prints: tuple[dict, ...], prefer_ja_over_highres: bool = False
+    prints: tuple[dict, ...], prefer_ja_over_highres: bool = True
 ) -> dict | None:
-    """自動選択時：通常版かつ高画質（デフォルトでは日本語版より画質を優先）を選択"""
+    """自動選択時：通常版・日本語版・高画質を優先"""
     if not prints:
         return None
     return max(
@@ -426,7 +616,7 @@ def pick_default_print(
 
 
 def pick_print_by_set_number(
-    set_code: str, collector_number: str, prefer_ja_over_highres: bool = False
+    set_code: str, collector_number: str, prefer_ja_over_highres: bool = True
 ) -> dict | None:
     """セットコード・コレクター番号指定時に仮画像を避けて優先ルールで選択"""
     candidates = [
@@ -447,7 +637,7 @@ def filter_prints(
     lang_mode: str,
     only_regular: bool = False,
     only_highres: bool = False,
-    prefer_ja_over_highres: bool = False,
+    prefer_ja_over_highres: bool = True,
 ) -> list[dict]:
     """言語設定・通常版・高画質絞り込みに応じてプリント候補を整理"""
     target = list(prints)
@@ -472,17 +662,22 @@ def filter_prints(
     return sorted(grouped.values(), key=sort_key, reverse=True)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=150)
 def download_image_bytes(url: str) -> bytes:
-    """元画像のバイト列をダウンロードしてキャッシュ"""
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    r.raise_for_status()
+    """元画像のバイト列をダウンロードしてキャッシュ（OOM対策で件数上限あり）"""
+    r = scryfall_get(url, bucket="img", timeout=20, accept_json=False)
+    if r.status_code != 200:
+        raise ScryfallAPIError(f"画像取得エラー (HTTP {r.status_code})", r.status_code)
     return r.content
 
 
 def build_image_reader(raw_bytes: bytes, compress_jpeg: bool) -> ImageReader:
     """必要に応じて高品質JPEG化してPDF用のImageReaderを生成"""
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    try:
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    except (UnidentifiedImageError, OSError) as e:
+        raise ScryfallAPIError("画像データの読み込みに失敗しました") from e
+
     buf = io.BytesIO()
     if compress_jpeg:
         img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -526,7 +721,10 @@ def render_watermark_preview(
     compress_jpeg: bool,
 ) -> Image.Image:
     """PDF出力に近いサイズ比率・位置・透明度で1枚分のプレビュー画像を生成"""
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    try:
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    except (UnidentifiedImageError, OSError) as e:
+        raise ScryfallAPIError("プレビュー画像の読み込みに失敗しました") from e
 
     if compress_jpeg:
         buf = io.BytesIO()
@@ -684,10 +882,13 @@ def generate_pdf(
     return buf.getvalue()
 
 
-# --- Session State ---
+# --- Session State 初期化 ---
 st.session_state.setdefault("selected_prints", {})
 st.session_state.setdefault("preview_card", None)
 st.session_state.setdefault("gallery_target_name", "")
+st.session_state.setdefault("add_watermark", True)
+st.session_state.setdefault("watermark_pos", "アート枠（テキスト回避）")
+st.session_state.setdefault("watermark_alpha", 0.25)
 
 selected_prints: dict[str, dict] = st.session_state["selected_prints"]
 
@@ -696,9 +897,9 @@ selected_prints: dict[str, dict] = st.session_state["selected_prints"]
 st.title("MTG 練習用プロキシPDF作成")
 
 deck_text = st.text_area(
-    "デッキリストを入力（英語・日本語 / `(SET) 番号` 付き形式も可）",
+    "デッキリストを入力（英語・日本語 / `(SET) 番号` / `SB:` 形式に対応）",
     height=220,
-    placeholder="4 Primeval Titan\n2 Amulet of Vigor (WWK) 121\n2 精力の護符\n2 Forest\n2 森",
+    placeholder="4 Primeval Titan\n2 Amulet of Vigor (WWK) 121\n2 精力の護符\nSB: 2 Dismember\n2 森",
 )
 
 col1, col2 = st.columns(2)
@@ -710,11 +911,11 @@ with col2:
     compress_jpeg = st.checkbox("軽量化（コンビニ印刷推奨）", value=True)
 
 prefer_ja_over_highres = st.checkbox(
-    "高画質より日本語版を優先する（OFF: 通常版＋高画質を優先し、その中から日本語版を選択）",
-    value=False,
+    "日本語版を優先する（通常版の中で日本語版→高画質の順に選択。OFFにすると日本語が低画質な場合のみ英語高画質へ切替）",
+    value=True,
 )
 
-parsed_deck, skipped_basics_preview = parse_decklist(deck_text, exclude_basics)
+parsed_deck, _ = parse_decklist(deck_text, exclude_basics)
 unique_card_names: list[str] = []
 seen_keys: set[str] = set()
 for _, name, _, _ in parsed_deck:
@@ -727,7 +928,7 @@ for _, name, _, _ in parsed_deck:
 st.divider()
 st.subheader("再録・絵違いの選択（任意）")
 st.caption(
-    "未指定のカードは通常版かつ高画質スキャン（`highres_scan`）を最優先し、その中から日本語版を自動選択します。"
+    "未指定のカードは通常版かつ日本語版・高画質を優先して自動選択します。"
     "リストに `(SET) 番号` がある場合はそのプリントを使用します。"
 )
 
@@ -752,23 +953,23 @@ with g_col2:
     fetch_prints_btn = st.button("絵柄候補を取得", use_container_width=True)
 
 if fetch_prints_btn:
-    target = (gallery_input_name or "").strip() or "Primeval Titan"
+    target = normalize_card_name(gallery_input_name or "") or "Primeval Titan"
     st.session_state["gallery_target_name"] = target
     with st.spinner(f"再録・絵違いを取得中: {target}"):
         try:
             prints = fetch_all_prints(target)
             if not prints:
-                st.error(f"カードが見つかりませんでした: {target}")
-        except requests.RequestException as e:
-            st.error(f"絵柄一覧の取得に失敗しました: {e}")
+                st.error(f"カード名が見つかりませんでした（404等）: {target}")
+        except (ScryfallAPIError, requests.RequestException) as e:
+            st.error(f"絵柄一覧の取得に失敗しました（一時エラー/制限の可能性）: {e}")
 
 active_gallery_name = st.session_state["gallery_target_name"]
 if active_gallery_name:
     try:
         all_prints = fetch_all_prints(active_gallery_name)
-    except requests.RequestException as e:
+    except (ScryfallAPIError, requests.RequestException) as e:
         all_prints = ()
-        st.error(f"絵柄一覧の取得に失敗しました: {e}")
+        st.error(f"絵柄一覧の取得に失敗しました（一時エラー/制限の可能性）: {e}")
 
     if all_prints:
         active_key = active_gallery_name.lower()
@@ -884,8 +1085,8 @@ if active_gallery_name:
                                     "label": p["label"],
                                     "raw_bytes": raw,
                                 }
-                            except requests.RequestException:
-                                pass
+                            except (ScryfallAPIError, requests.RequestException) as e:
+                                st.warning(f"プレビュー画像の取得に失敗しました: {e}")
                             st.rerun()
 
 if selected_prints:
@@ -903,93 +1104,115 @@ if selected_prints:
             selected_prints.clear()
             st.rerun()
 
-# --- 透かし設定・プレビューセクション ---
+# --- 透かし設定・プレビューセクション（fragmentで部分再描画） ---
 st.divider()
 st.subheader("透かし設定・プレビュー")
-add_watermark = st.checkbox("カードに 'PROXY' の透かしを入れる", value=True)
-if add_watermark:
-    w_col1, w_col2 = st.columns(2)
-    with w_col1:
-        watermark_pos = st.radio(
-            "透かしの位置",
-            ["アート枠（テキスト回避）", "カード中央（斜め）"],
-            horizontal=True,
-        )
-    with w_col2:
-        watermark_alpha = st.slider(
-            "透かしの濃さ（透明度）",
-            min_value=0.10,
-            max_value=0.60,
-            value=0.25,
-            step=0.05,
-        )
-else:
-    watermark_pos = "アート枠（テキスト回避）"
-    watermark_alpha = 0.25
 
 default_preview_name = unique_card_names[0] if unique_card_names else "Primeval Titan"
 
-p_col1, p_col2 = st.columns([2, 1], vertical_alignment="bottom")
-with p_col1:
-    preview_card_input = st.text_input(
-        "プレビュー対象カード（空欄ならリスト先頭 / 未入力時は Primeval Titan）",
-        placeholder=default_preview_name,
-    )
-with p_col2:
-    load_preview_btn = st.button("1枚プレビューを取得", use_container_width=True)
 
-target_preview_name = preview_card_input.strip() or default_preview_name
+@st.fragment
+def render_watermark_section(
+    default_name: str, prefer_ja: bool, use_jpeg: bool
+) -> None:
+    add_wm = st.checkbox("カードに 'PROXY' の透かしを入れる", key="add_watermark")
+    if add_wm:
+        w_col1, w_col2 = st.columns(2)
+        with w_col1:
+            wm_pos = st.radio(
+                "透かしの位置",
+                ["アート枠（テキスト回避）", "カード中央（斜め）"],
+                horizontal=True,
+                key="watermark_pos",
+            )
+        with w_col2:
+            wm_alpha = st.slider(
+                "透かしの濃さ（透明度）",
+                min_value=0.10,
+                max_value=0.60,
+                step=0.05,
+                key="watermark_alpha",
+            )
+    else:
+        wm_pos = st.session_state["watermark_pos"]
+        wm_alpha = st.session_state["watermark_alpha"]
 
-if load_preview_btn:
-    with st.spinner(f"プレビュー画像を取得中: {target_preview_name}"):
-        try:
-            custom = selected_prints.get(target_preview_name.lower())
-            if custom:
-                chosen_print = custom
-            else:
-                chosen_print = pick_default_print(
-                    fetch_all_prints(target_preview_name), prefer_ja_over_highres
+    p_col1, p_col2 = st.columns([2, 1], vertical_alignment="bottom")
+    with p_col1:
+        preview_card_input = st.text_input(
+            "プレビュー対象カード（空欄ならリスト先頭 / 未入力時は Primeval Titan）",
+            placeholder=default_name,
+            key="preview_card_input",
+        )
+    with p_col2:
+        load_preview_btn = st.button("1枚プレビューを取得", use_container_width=True)
+
+    target_preview_name = normalize_card_name(preview_card_input) or default_name
+
+    if load_preview_btn:
+        with st.spinner(f"プレビュー画像を取得中: {target_preview_name}"):
+            try:
+                custom = st.session_state["selected_prints"].get(
+                    target_preview_name.lower()
                 )
+                if custom:
+                    chosen_print = custom
+                else:
+                    chosen_print = pick_default_print(
+                        fetch_all_prints(target_preview_name), prefer_ja
+                    )
 
-            if not chosen_print:
-                st.session_state["preview_card"] = None
-                st.error(f"プレビュー用カードが見つかりませんでした: {target_preview_name}")
-            else:
-                raw_bytes = download_image_bytes(chosen_print["png_urls"][0])
-                st.session_state["preview_card"] = {
-                    "name": target_preview_name,
-                    "label": chosen_print["label"],
-                    "raw_bytes": raw_bytes,
-                }
-        except requests.RequestException as e:
-            st.error(f"画像の取得に失敗しました: {e}")
+                if not chosen_print:
+                    st.session_state["preview_card"] = None
+                    st.error(f"プレビュー用カードが見つかりませんでした: {target_preview_name}")
+                else:
+                    raw_bytes = download_image_bytes(chosen_print["png_urls"][0])
+                    st.session_state["preview_card"] = {
+                        "name": target_preview_name,
+                        "label": chosen_print["label"],
+                        "raw_bytes": raw_bytes,
+                    }
+            except (ScryfallAPIError, requests.RequestException) as e:
+                st.error(f"画像の取得に失敗しました: {e}")
 
-preview_card = st.session_state.get("preview_card")
-if preview_card:
-    preview_img = render_watermark_preview(
-        preview_card["raw_bytes"],
-        add_watermark=add_watermark,
-        position=watermark_pos,
-        alpha=watermark_alpha,
-        compress_jpeg=compress_jpeg,
-    )
-    state_label = (
-        f"{watermark_pos} / 濃さ {watermark_alpha:.2f}"
-        if add_watermark
-        else "透かしなし"
-    )
-    st.image(
-        preview_img,
-        caption=f"プレビュー: {preview_card['name']} {preview_card.get('label', '')}（{state_label}）",
-        width=320,
-    )
-    st.caption(
-        "※プレビューはPillow描画のため、PDF側（ReportLabのHelvetica-Boldベクター描画）とフォント形状・輪郭の細部がわずかに異なる場合があります。"
-    )
+    preview_card = st.session_state.get("preview_card")
+    if preview_card:
+        try:
+            preview_img = render_watermark_preview(
+                preview_card["raw_bytes"],
+                add_watermark=add_wm,
+                position=wm_pos,
+                alpha=wm_alpha,
+                compress_jpeg=use_jpeg,
+            )
+            state_label = (
+                f"{wm_pos} / 濃さ {wm_alpha:.2f}" if add_wm else "透かしなし"
+            )
+            st.image(
+                preview_img,
+                caption=f"プレビュー: {preview_card['name']} {preview_card.get('label', '')}（{state_label}）",
+                width=320,
+            )
+            st.caption(
+                "※プレビューはPillow描画のため、PDF側（ReportLabのHelvetica-Boldベクター描画）とフォント形状・輪郭の細部がわずかに異なる場合があります。"
+            )
+        except ScryfallAPIError as e:
+            st.error(str(e))
+
+
+render_watermark_section(default_preview_name, prefer_ja_over_highres, compress_jpeg)
 
 # --- PDF生成 ---
 st.divider()
-if st.button("PDFを生成", type="primary"):
+btn_col1, btn_col2 = st.columns([2, 1])
+with btn_col1:
+    generate_btn = st.button("PDFを生成", type="primary", use_container_width=True)
+with btn_col2:
+    if st.button("取得キャッシュをクリア", use_container_width=True):
+        st.cache_data.clear()
+        st.success("取得キャッシュをクリアしました。")
+
+if generate_btn:
     parsed, skipped_basics = parse_decklist(deck_text, exclude_basics)
     if not parsed:
         st.warning("印刷対象のカードが見つかりませんでした。")
@@ -997,18 +1220,35 @@ if st.button("PDFを生成", type="primary"):
         progress = st.progress(0)
         status = st.empty()
         pdf_images = []
-        not_found = []
-        fallback_en_for_highres = []
-        lowres_cards = []
-        non_regular_cards = []
+        not_found: list[str] = []
+        api_errors: list[str] = []
+        fallback_en_for_highres: list[str] = []
+        lowres_cards: list[str] = []
+        non_regular_cards: list[str] = []
         reader_cache: dict[tuple[str, ...], list[ImageReader]] = {}
+
+        # 英語カードは /cards/collection で事前に一括解決（APIリクエスト数削減）
+        batch_oracles: dict[str, tuple[str | None, dict]] = {}
+        en_names_to_batch = [
+            name
+            for _, name, set_code, collector_number in parsed
+            if name.lower() not in selected_prints
+            and not (set_code and collector_number)
+            and not is_japanese_text(name)
+        ]
+        if en_names_to_batch:
+            status.text("英語カード情報を一括取得中...")
+            try:
+                batch_oracles = batch_resolve_english_oracles(en_names_to_batch)
+            except (ScryfallAPIError, requests.RequestException) as e:
+                st.warning(f"一括取得に失敗したため個別取得に切り替えます: {e}")
 
         for i, (count, name, set_code, collector_number) in enumerate(parsed):
             status.text(f"取得中 ({i + 1}/{len(parsed)}): {name}")
             try:
                 custom = selected_prints.get(name.lower())
                 chosen_print = None
-                all_prints_for_card = ()
+                all_prints_for_card: tuple[dict, ...] = ()
 
                 if custom:
                     chosen_print = custom
@@ -1018,18 +1258,26 @@ if st.button("PDFを生成", type="primary"):
                     )
 
                 if not chosen_print:
-                    all_prints_for_card = fetch_all_prints(name)
+                    batch_hit = batch_oracles.get(name.lower())
+                    if batch_hit:
+                        oid, base_card = batch_hit
+                        if oid:
+                            all_prints_for_card = fetch_prints_by_oracle_id(oid)
+                        if not all_prints_for_card:
+                            single = normalize_print_info(base_card)
+                            all_prints_for_card = (single,) if single else ()
+                    else:
+                        all_prints_for_card = fetch_all_prints(name)
+
                     chosen_print = pick_default_print(
                         all_prints_for_card, prefer_ja_over_highres
                     )
 
                 if not chosen_print:
-                    not_found.append(name)
+                    append_unique(not_found, name)
                 else:
                     if not chosen_print["is_highres"]:
-                        entry = f"{name} → {chosen_print['label']}"
-                        if entry not in lowres_cards:
-                            lowres_cards.append(entry)
+                        append_unique(lowres_cards, f"{name} → {chosen_print['label']}")
 
                     if all_prints_for_card:
                         has_ja_standard = any(
@@ -1044,14 +1292,16 @@ if st.button("PDFを生成", type="primary"):
                             and has_ja_standard
                             and chosen_print["is_highres"]
                         ):
-                            entry = f"{name} → {chosen_print['label']}"
-                            if entry not in fallback_en_for_highres:
-                                fallback_en_for_highres.append(entry)
+                            append_unique(
+                                fallback_en_for_highres,
+                                f"{name} → {chosen_print['label']}",
+                            )
 
                         if not chosen_print["is_standard_treatment"]:
-                            entry = f"{name} → {chosen_print['label']}"
-                            if entry not in non_regular_cards:
-                                non_regular_cards.append(entry)
+                            append_unique(
+                                non_regular_cards,
+                                f"{name} → {chosen_print['label']}",
+                            )
 
                     urls = (
                         chosen_print["png_urls"]
@@ -1065,48 +1315,62 @@ if st.button("PDFを生成", type="primary"):
                         ]
                     for _ in range(count):
                         pdf_images.extend(reader_cache[urls])
-            except requests.RequestException:
-                not_found.append(name)
+            except (ScryfallAPIError, requests.RequestException) as e:
+                append_unique(api_errors, f"{name}（{e}）")
 
             progress.progress((i + 1) / len(parsed))
 
-        status.text("PDFを生成中...")
-        pdf_bytes = generate_pdf(
-            pdf_images,
-            draw_marks=draw_marks,
-            add_watermark=add_watermark,
-            watermark_pos=watermark_pos,
-            watermark_alpha=watermark_alpha,
-        )
-        size_mb = len(pdf_bytes) / (1024 * 1024)
-        pages = (len(pdf_images) + 8) // 9
-
+        if api_errors:
+            st.error(
+                "通信エラー・レート制限で取得できなかったカード（数秒おいて再度「PDFを生成」を押すと、成功済みカードはキャッシュのまま失敗分だけ再取得します）:\n- "
+                + "\n- ".join(api_errors)
+            )
         if not_found:
-            st.error(f"取得できなかったカード: {', '.join(not_found)}")
-        if fallback_en_for_highres:
-            st.info(
-                "高画質優先のため英語版を選択したカード（日本語通常版が低画質等）:\n- "
-                + "\n- ".join(fallback_en_for_highres)
-            )
-        if lowres_cards:
-            st.warning(
-                "高画質版が見つからず低解像度画像を使用したカード:\n- "
-                + "\n- ".join(lowres_cards)
-            )
-        if non_regular_cards:
-            st.info(
-                "通常版が見つからず特殊仕様/特殊セットを使用したカード:\n- "
-                + "\n- ".join(non_regular_cards)
+            st.error(
+                "カード名が見つからなかったカード（表記・スペース・スペルを確認してください）: "
+                + ", ".join(not_found)
             )
 
-        msg = f"完了！ 全 {len(pdf_images)} 枚 / {pages} ページ（{size_mb:.2f} MB）"
-        if skipped_basics > 0:
-            msg += f" ※基本土地 {skipped_basics} 枚を除外"
-        st.success(msg)
+        if not pdf_images:
+            status.empty()
+            st.warning("PDFに出力できるカード画像が1枚も取得できませんでした。")
+        else:
+            status.text("PDFを生成中...")
+            pdf_bytes = generate_pdf(
+                pdf_images,
+                draw_marks=draw_marks,
+                add_watermark=st.session_state["add_watermark"],
+                watermark_pos=st.session_state["watermark_pos"],
+                watermark_alpha=st.session_state["watermark_alpha"],
+            )
+            status.empty()
+            size_mb = len(pdf_bytes) / (1024 * 1024)
+            pages = (len(pdf_images) + 8) // 9
 
-        st.download_button(
-            "PDFをダウンロード",
-            data=pdf_bytes,
-            file_name="mtg_proxies.pdf",
-            mime="application/pdf",
-        )
+            if fallback_en_for_highres:
+                st.info(
+                    "高画質優先のため英語版を選択したカード（日本語通常版が低画質等）:\n- "
+                    + "\n- ".join(fallback_en_for_highres)
+                )
+            if lowres_cards:
+                st.warning(
+                    "高画質版が見つからず低解像度画像を使用したカード:\n- "
+                    + "\n- ".join(lowres_cards)
+                )
+            if non_regular_cards:
+                st.info(
+                    "通常版が見つからず特殊仕様/特殊セットを使用したカード:\n- "
+                    + "\n- ".join(non_regular_cards)
+                )
+
+            msg = f"完了！ 全 {len(pdf_images)} 枚 / {pages} ページ（{size_mb:.2f} MB）"
+            if skipped_basics > 0:
+                msg += f" ※基本土地 {skipped_basics} 枚を除外"
+            st.success(msg)
+
+            st.download_button(
+                "PDFをダウンロード",
+                data=pdf_bytes,
+                file_name="mtg_proxies.pdf",
+                mime="application/pdf",
+            )
